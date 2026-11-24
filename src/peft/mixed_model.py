@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import os
-import warnings
 from contextlib import contextmanager
 from typing import Any, Optional, Self, Union
 
@@ -29,21 +28,18 @@ from peft.utils.constants import DUMMY_MODEL_CONFIG
 from .config import PeftConfig
 from .peft_model import PeftModel
 from .tuners import MixedModel
-from .tuners.tuners_utils import BaseTunerLayer
-from .utils import AuxiliaryTrainingWrapper, _set_adapter, _set_trainable, is_activation_checkpointing
+from .utils import _set_adapter, _set_trainable
+from .utils.other import is_gradient_checkpointing
 
 
 def _prepare_model_for_gradient_checkpointing(model: nn.Module) -> None:
     r"""
     Prepares the model for gradient checkpointing if necessary
-
-    Note: In newer Transformers versions, this is called 'activation checkpointing'.
     """
     # Note: same as PeftModel._prepare_model_for_gradient_checkpointing
-    if not is_activation_checkpointing(model, default=True):
+    if not is_gradient_checkpointing(model, default=True):
         return model
 
-    # TODO: Skip this workaround for use_reentrant=False if Transformers exposes a public API to check it.
     if not (
         getattr(model, "is_loaded_in_8bit", False)
         or getattr(model, "is_loaded_in_4bit", False)
@@ -199,23 +195,11 @@ class PeftMixedModel(PushToHubMixin, torch.nn.Module):
         """
         Disables the adapter module.
         """
-        enabled_states = {
-            not module.disable_adapters
-            for module in self.modules()
-            if isinstance(module, (BaseTunerLayer, AuxiliaryTrainingWrapper))
-        }
-        if len(enabled_states) > 1:
-            warnings.warn(
-                "The model contains some adapter layers that are enabled and others that are disabled. "
-                "This is most likely unintentional. After exiting the disable_adapter context, all adapters "
-                "will be enabled"
-            )
         try:
             self.base_model.disable_adapter_layers()
             yield
         finally:
-            if True in enabled_states:
-                self.base_model.enable_adapter_layers()
+            self.base_model.enable_adapter_layers()
 
     def add_adapter(
         self,

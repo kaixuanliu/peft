@@ -37,7 +37,6 @@ from safetensors.torch import storage_ptr, storage_size
 from transformers import PreTrainedModel
 
 from ..import_utils import (
-    get_transformers_cache_name,
     is_gptqmodel_available,
     is_torch_tpu_available,
     is_transformers_ge_v5,
@@ -155,20 +154,11 @@ def infer_device() -> str:
         return "xpu"
     elif is_npu_available():
         return "npu"
-    elif hasattr(torch, "accelerator") and torch.accelerator.is_available():
-        accelerator = torch.accelerator.current_accelerator()
-        if accelerator is not None:
-            return accelerator.type
     return "cpu"
 
 
 def prepare_model_for_kbit_training(
-    model,
-    use_gradient_checkpointing=True,
-    activation_checkpointing_kwargs=None,
-    auto_clear_cache=True,
-    *,
-    gradient_checkpointing_kwargs=None,
+    model, use_gradient_checkpointing=True, gradient_checkpointing_kwargs=None, auto_clear_cache=True
 ):
     r"""
     Note this method only works for `transformers` models.
@@ -183,18 +173,14 @@ def prepare_model_for_kbit_training(
             The loaded model from `transformers`
         use_gradient_checkpointing (`bool`, *optional*, defaults to `True`):
             If True, use gradient checkpointing to save memory at the expense of slower backward pass.
-        activation_checkpointing_kwargs (`dict`, *optional*, defaults to `None`):
-            Keyword arguments to pass to the activation checkpointing function, please refer to the documentation of
+        gradient_checkpointing_kwargs (`dict`, *optional*, defaults to `None`):
+            Keyword arguments to pass to the gradient checkpointing function, please refer to the documentation of
             `torch.utils.checkpoint.checkpoint` for more details about the arguments that you can pass to that method.
-            Note this is only available in the transformers versions (> 4.34.1).
+            Note this is only available in the latest transformers versions (> 4.34.1).
         auto_clear_cache (`bool`, *optional*, defaults to `True`):
             Whether to empty the accelerator cache after upcasting parameters to fp32. This releases memory held by the
             caching allocator, which is especially helpful on devices that share host and accelerator memory. Set to
             `False` to skip this step.
-        gradient_checkpointing_kwargs (`dict`, *optional*, defaults to `None`):
-            Keyword arguments to pass to the activation checkpointing function. This argument exists only for backwards
-            compatiblity and is deprecated, please use `activation_checkpointing_kwargs` instead. It will be removed in
-            PEFT v1.2.
     """
     loaded_in_kbit = getattr(model, "is_loaded_in_8bit", False) or getattr(model, "is_loaded_in_4bit", False)
     is_gptq_quantized = getattr(model, "quantization_method", None) == "gptq"
@@ -203,21 +189,8 @@ def prepare_model_for_kbit_training(
     is_torchao_quantized = getattr(model, "quantization_method", None) == "torchao"
     is_hqq_quantized = getattr(model, "quantization_method", None) == "hqq" or getattr(model, "hqq_quantized", False)
 
-    # TODO: remove gradient_checkpointing_kwargs in v1.2
-    if gradient_checkpointing_kwargs and activation_checkpointing_kwargs:
-        raise ValueError(
-            "Don't use `activation_checkpointing_kwargs` and `gradient_checkpointing_kwargs` at the same time, only "
-            "use `activation_checkpointing_kwargs`; `gradient_checkpointing_kwargs` is deprecated and will be removed "
-            "in v1.2."
-        )
-
-    if gradient_checkpointing_kwargs:
-        warnings.warn(
-            "`gradient_checkpointing_kwargs` is deprecated and will be removed in v1.2. Use "
-            "`activation_checkpointing_kwargs` instead.",
-            FutureWarning,
-        )
-        activation_checkpointing_kwargs = gradient_checkpointing_kwargs
+    if gradient_checkpointing_kwargs is None:
+        gradient_checkpointing_kwargs = {}
 
     for name, param in model.named_parameters():
         # freeze base model's layers
@@ -255,9 +228,8 @@ def prepare_model_for_kbit_training(
         or is_hqq_quantized
         or is_torchao_quantized
     ) and use_gradient_checkpointing:
-        # Make sure that at least one of the model inputs requires a gradient when gradient checkpointing
-        # and `use_reentrant=True` is used (a requirement by torch.utils.checkpoint).
-        if activation_checkpointing_kwargs is not None and activation_checkpointing_kwargs.get("use_reentrant", False):
+        # When having `use_reentrant=False` + gradient_checkpointing, there is no need for this hack
+        if "use_reentrant" not in gradient_checkpointing_kwargs or gradient_checkpointing_kwargs["use_reentrant"]:
             # For backward compatibility
             if hasattr(model, "enable_input_require_grads"):
                 model.enable_input_require_grads()
@@ -268,31 +240,29 @@ def prepare_model_for_kbit_training(
 
                 model.get_input_embeddings().register_forward_hook(make_inputs_require_grad)
 
-        # To support older transformers versions, check if the model supports gradient_checkpointing_kwargs
-
+        # transformers v5+ deprecates gradient_checkpointing_enable in favor of activation_checkpointing_enable
         if hasattr(model, "activation_checkpointing_enable"):
-            # enable activation checkpointing for memory efficiency; method was renamed in Transformers v5.23
-            model.activation_checkpointing_enable(activation_checkpointing_kwargs=activation_checkpointing_kwargs)
-        else:
-            # TODO: remove once Transformers <= 4.34 is no longer supported
-            _supports_gc_kwargs = "gradient_checkpointing_kwargs" in list(
-                inspect.signature(model.gradient_checkpointing_enable).parameters
-            )
-            if not _supports_gc_kwargs and activation_checkpointing_kwargs:
-                warnings.warn(
-                    "gradient_checkpointing_kwargs / activation_checkpointing_kwargs is not supported in this "
-                    "version of transformers. The passed kwargs will be ignored."
-                    " if you want to use that feature, please upgrade to the latest version of transformers.",
-                    FutureWarning,
-                )
+            model.activation_checkpointing_enable(activation_checkpointing_kwargs=gradient_checkpointing_kwargs)
+            return model
 
-            gc_enable_kwargs = (
-                {} if not _supports_gc_kwargs else {"gradient_checkpointing_kwargs": activation_checkpointing_kwargs}
+        # To support older transformers versions, check if the model supports gradient_checkpointing_kwargs
+        _supports_gc_kwargs = "gradient_checkpointing_kwargs" in list(
+            inspect.signature(model.gradient_checkpointing_enable).parameters
+        )
+
+        if not _supports_gc_kwargs and len(gradient_checkpointing_kwargs) > 0:
+            warnings.warn(
+                "gradient_checkpointing_kwargs is not supported in this version of transformers. The passed kwargs will be ignored."
+                " if you want to use that feature, please upgrade to the latest version of transformers.",
+                FutureWarning,
             )
 
-            # TODO: remove the whole `else` branch once Transformers < v6 no longer supported enable gradient
-            # checkpointing for memory efficiency
-            model.gradient_checkpointing_enable(**gc_enable_kwargs)
+        gc_enable_kwargs = (
+            {} if not _supports_gc_kwargs else {"gradient_checkpointing_kwargs": gradient_checkpointing_kwargs}
+        )
+
+        # enable gradient checkpointing for memory efficiency
+        model.gradient_checkpointing_enable(**gc_enable_kwargs)
     return model
 
 
@@ -892,19 +862,21 @@ class ModulesToSaveWrapper(AuxiliaryTrainingWrapper):
     ) -> torch.nn.Module:
         """Return the module that replaces this wrapper when unloading the PEFT model.
 
-        When merging, retain the selected adapter's modules_to_save copy, defaulting to the active adapter. If that
-        copy is itself a tuner layer, it is merged first. Without merging, or if no selected adapter targets this
-        wrapper, return the original module.
+        When merging, this is the modules_to_save copy of the active adapter, so that the trained weights are kept. If
+        that copy is itself a tuner layer, it is merged first. Without merging, or if no adapter is active on this
+        wrapper, the original module is returned, i.e. the base model is restored.
         """
+        if not self.active_adapters:
+            # none of the modules_to_save adapters of this module are active, e.g. because the model's active adapter
+            # does not use modules_to_save on this module; like in forward, the original module is used in this case
+            return self.original_module
+
         if not merge:
+            # without merging, unloading should give back the base model, so the original module is returned instead
+            # of the trained modules_to_save copy
             return self.original_module
 
-        selected_adapters = self.active_adapters if adapter_names is None else adapter_names
-        adapter_name = self.check_set_adapter(selected_adapters) if selected_adapters else None
-        if adapter_name is None:
-            return self.original_module
-
-        new_module = self.modules_to_save[adapter_name]
+        new_module = self.modules_to_save[self.active_adapter]
 
         # TODO: not sure if this is still a sensible thing to do. We would basically have to
         # do the same checks as `_unload_and_optionally_merge` to support MHA, for example.
@@ -1789,6 +1761,13 @@ def set_additional_trainable_modules(model, peft_config, model_config, adapter_n
             )
 
 
+def is_gradient_checkpointing(model, default: bool) -> bool:
+    """Check whether gradient checkpointing is enabled, avoiding the deprecated attribute in Transformers v5+."""
+    if hasattr(type(model), "is_activation_checkpointing"):
+        return getattr(model, "is_activation_checkpointing", default)
+    return getattr(model, "is_gradient_checkpointing", default)
+
+
 def create_attention_mask(
     model, *, model_input, attention_mask, past_key_values, cache_position, batch_size, sequence_length, position_ids
 ):
@@ -1829,7 +1808,7 @@ def create_attention_mask(
                 config=model.config,
                 inputs_embeds=dummy_embeds,
                 attention_mask=attention_mask,
-                **{get_transformers_cache_name(): past_key_values},
+                past_key_values=past_key_values,
                 token_type_ids=token_type_ids,
                 position_ids=position_ids,
             )
